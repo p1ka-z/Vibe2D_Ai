@@ -88,6 +88,7 @@ export default function App() {
           return [newLive, ...filtered];
         });
       }
+      setLiveLoading(false); // Clear loading on success or valid response
     } catch (error: any) {
       console.error("Failed to fetch live data:", error);
       if (retries > 0) {
@@ -95,9 +96,8 @@ export default function App() {
         setTimeout(() => fetchLiveData(retries - 1), 2000);
       } else {
         setLiveError(error.message === "Failed to fetch" ? "Network error. Please check your connection." : error.message);
+        setLiveLoading(false); // Clear loading on final error
       }
-    } finally {
-      if (retries === 0) setLiveLoading(false);
     }
   };
 
