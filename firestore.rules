@@ -1,0 +1,46 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    // Collection: results
+    // Fields:
+    //   - date: string (required)
+    //   - s1100: string (required)
+    //   - s1201: string (required)
+    //   - s1500: string (required)
+    //   - s1630: string (required)
+    //   - authorUid: string (required)
+    //   - createdAt: timestamp (optional)
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isValidResult(data) {
+      return data.date is string && data.date.size() == 10 &&
+             data.s1100 is string && data.s1100.size() <= 2 &&
+             data.s1201 is string && data.s1201.size() <= 2 &&
+             data.s1500 is string && data.s1500.size() <= 2 &&
+             data.s1630 is string && data.s1630.size() <= 2 &&
+             data.authorUid is string;
+    }
+
+    match /results/{resultId} {
+      allow read: if true; // Publicly readable for analysis
+      allow create: if isAuthenticated() && isValidResult(request.resource.data) && request.resource.data.authorUid == request.auth.uid;
+      allow update: if isAuthenticated() && isValidResult(request.resource.data) && resource.data.authorUid == request.auth.uid;
+      allow delete: if isAuthenticated() && resource.data.authorUid == request.auth.uid;
+    }
+
+    match /users/{userId} {
+      allow read, write: if isOwner(userId);
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "entities": {
+    "TwoDResult": {
+      "title": "2D Result",
+      "description": "Historical 2D lottery results for 4 sessions per day.",
+      "type": "object",
+      "properties": {
+        "date": { "type": "string", "format": "date", "description": "The date of the result (YYYY-MM-DD)" },
+        "s1100": { "type": "string", "description": "11:00 AM session result" },
+        "s1201": { "type": "string", "description": "12:01 PM session result" },
+        "s1500": { "type": "string", "description": "03:00 PM session result" },
+        "s1630": { "type": "string", "description": "04:30 PM session result" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "authorUid": { "type": "string" }
+      },
+      "required": ["date", "s1100", "s1201", "s1500", "s1630", "authorUid"]
+    }
+  },
+  "firestore": {
+    "/results/{resultId}": {
+      "schema": "TwoDResult",
+      "description": "Collection of historical 2D lottery results."
+    }
+  }
+}
