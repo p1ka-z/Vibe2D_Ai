@@ -3,7 +3,7 @@ import { createServer as createViteServer } from "vite";
 import path from "path";
 import app from "./api/index"; // Extensionless for better compatibility
 
-const PORT = 3000;
+const PORT = parseInt(process.env.PORT || "3000");
 
 async function startServer() {
   // Vite middleware for development
