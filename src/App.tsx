@@ -15,20 +15,27 @@ import {
   Trash2
 } from 'lucide-react';
 import { format } from 'date-fns';
-import { getAIPredictions, TwoDResult } from './services/geminiService';
+import { getAIPredictions, getDailyOverallPrediction, TwoDResult } from './services/geminiService';
+import { Analytics } from './components/Analytics';
 import { auth, db, signIn, logout, handleFirestoreError, OperationType } from './firebase';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import { collection, onSnapshot, query, orderBy, addDoc, deleteDoc, doc, serverTimestamp } from 'firebase/firestore';
+import { collection, onSnapshot, query, orderBy, addDoc, deleteDoc, doc, serverTimestamp, where, limit, setDoc } from 'firebase/firestore';
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [history, setHistory] = useState<TwoDResult[]>([]);
+  const [liveData, setLiveData] = useState<TwoDResult | null>(null);
+  const [predictionHistory, setPredictionHistory] = useState<any[]>([]);
+  const [dailyPrediction, setDailyPrediction] = useState<any>(null);
   const [predictions, setPredictions] = useState<any>(null);
   const [loading, setLoading] = useState(false);
+  const [dailyLoading, setDailyLoading] = useState(false);
   const [liveLoading, setLiveLoading] = useState(false);
   const [liveError, setLiveError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'live' | 'history' | 'ai'>('live');
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<'live' | 'history' | 'ai' | 'analytics'>('live');
   const [isEditing, setIsEditing] = useState(false);
+  const [stats, setStats] = useState({ hot: '--', cold: '--', trend: '--' });
   const [editData, setEditData] = useState<TwoDResult>({ 
     date: format(new Date(), 'yyyy-MM-dd'), 
     s1100: '', 
@@ -60,6 +67,34 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
+  // Firestore Listener for AI Predictions
+  useEffect(() => {
+    const q = query(collection(db, 'predictions'), orderBy('createdAt', 'desc'));
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const results = snapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      }));
+      setPredictionHistory(results);
+    }, (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'predictions');
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Firestore Listener for Daily Predictions
+  useEffect(() => {
+    const today = format(new Date(), 'yyyy-MM-dd');
+    const unsubscribe = onSnapshot(doc(db, 'daily_predictions', today), (snapshot) => {
+      if (snapshot.exists()) {
+        setDailyPrediction(snapshot.data());
+      }
+    }, (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'daily_predictions');
+    });
+    return () => unsubscribe();
+  }, []);
+
   const fetchLiveData = async (retries = 3) => {
     setLiveLoading(true);
     setLiveError(null);
@@ -73,22 +108,23 @@ export default function App() {
       
       if (data && data.live) {
         const results = data.result || [];
-        const findResult = (time: string) => results.find((r: any) => r.open_time === time)?.twod;
+        const findResult = (time: string) => {
+          const r = results.find((r: any) => r.open_time === time);
+          return (r && r.twod && r.twod !== '--') ? r.twod : '--';
+        };
         
         const newLive = {
           date: data.live.date || format(new Date(), 'yyyy-MM-dd'),
-          s1100: findResult("11:00:00") || '--',
-          s1201: findResult("12:01:00") || data.live.twod || '--',
-          s1500: findResult("15:00:00") || '--',
-          s1630: findResult("16:30:00") || '--',
+          s1100: findResult("11:00:00"),
+          s1201: findResult("12:01:00"),
+          s1500: findResult("15:00:00"),
+          s1630: findResult("16:30:00"),
+          liveTwod: data.live.twod || '--' // Keep the "random" live number separate
         };
         
-        setHistory(prev => {
-          const filtered = prev.filter(h => h.date !== newLive.date);
-          return [newLive, ...filtered];
-        });
+        setLiveData(newLive);
       }
-      setLiveLoading(false); // Clear loading on success or valid response
+      setLiveLoading(false);
     } catch (error: any) {
       console.error("Failed to fetch live data:", error);
       if (retries > 0) {
@@ -107,13 +143,93 @@ export default function App() {
     return () => clearInterval(interval);
   }, []);
 
+  const calculateStats = (data: TwoDResult[]) => {
+    if (data.length === 0) return;
+    
+    const today = format(new Date(), 'yyyy-MM-dd');
+    const historicalData = data.filter(row => row.date !== today);
+    
+    if (historicalData.length === 0) return;
+
+    const allNumbers: string[] = [];
+    // Use last 30 days of historical data for better insights
+    historicalData.slice(0, 30).forEach(row => {
+      [row.s1100, row.s1201, row.s1500, row.s1630].forEach(n => {
+        if (n && n !== '--') allNumbers.push(n);
+      });
+    });
+
+    if (allNumbers.length === 0) return;
+
+    const counts: Record<string, number> = {};
+    allNumbers.forEach(n => counts[n] = (counts[n] || 0) + 1);
+
+    const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+    const hot = sorted[0]?.[0] || '--';
+    const cold = sorted[sorted.length - 1]?.[0] || '--';
+
+    const evenCount = allNumbers.filter(n => parseInt(n) % 2 === 0).length;
+    const oddCount = allNumbers.length - evenCount;
+    const trend = evenCount > oddCount ? 'Even' : (oddCount > evenCount ? 'Odd' : 'Mixed');
+
+    setStats({ hot, cold, trend });
+  };
+
+  useEffect(() => {
+    calculateStats(history);
+  }, [history]);
+
+  const handleDailyPredict = async () => {
+    if (history.length === 0 || !user) return;
+    setDailyLoading(true);
+    const daily = await getDailyOverallPrediction(history, predictionHistory);
+    if (daily) {
+      try {
+        const today = format(new Date(), 'yyyy-MM-dd');
+        await setDoc(doc(db, 'daily_predictions', today), {
+          ...daily,
+          authorUid: user.uid,
+          createdAt: serverTimestamp(),
+          date: today
+        });
+        setDailyPrediction(daily);
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, 'daily_predictions');
+      }
+    }
+    setDailyLoading(false);
+  };
+
   const handlePredict = async () => {
     if (history.length === 0) return;
     setLoading(true);
-    const result = await getAIPredictions(history);
+    setAiError(null);
+    
+    // Auto-generate daily prediction if it doesn't exist
+    if (!dailyPrediction && user) {
+      await handleDailyPredict();
+    }
+
+    const result = await getAIPredictions(history, predictionHistory);
     if (result) {
       setPredictions(result);
       setActiveTab('ai');
+      
+      // Save prediction to Firestore if user is logged in
+      if (user) {
+        try {
+          await addDoc(collection(db, 'predictions'), {
+            ...result,
+            authorUid: user.uid,
+            createdAt: serverTimestamp(),
+            date: format(new Date(), 'yyyy-MM-dd')
+          });
+        } catch (error) {
+          handleFirestoreError(error, OperationType.CREATE, 'predictions');
+        }
+      }
+    } else {
+      setAiError("AI ခန့်မှန်းချက် ရယူရာတွင် အမှားအယွင်းရှိနေပါသည်။ ခဏနေမှ ပြန်ကြိုးစားကြည့်ပါ သို့မဟုတ် သင့်ဒေသတွင် ဝန်ဆောင်မှုမရရှိနိုင်ခြင်း ဖြစ်နိုင်ပါသည်။");
     }
     setLoading(false);
   };
@@ -206,7 +322,7 @@ export default function App() {
             </button>
           )}
           <button 
-            onClick={fetchLiveData}
+            onClick={() => fetchLiveData()}
             disabled={liveLoading}
             className="p-2 rounded-full glass-card hover:bg-white transition-colors disabled:opacity-50"
           >
@@ -216,12 +332,12 @@ export default function App() {
       </header>
 
       {/* Navigation Tabs */}
-      <nav className="flex gap-2 mb-8 p-1 glass-card rounded-full overflow-hidden bg-white/50">
-        {(['live', 'ai', 'history'] as const).map((tab) => (
+      <nav className="flex gap-2 mb-8 p-1 glass-card rounded-full overflow-x-auto bg-white/50 no-scrollbar">
+        {(['live', 'ai', 'history', 'analytics'] as const).map((tab) => (
           <button
             key={tab}
             onClick={() => setActiveTab(tab)}
-            className={`flex-1 py-2 px-4 rounded-full text-sm font-medium transition-all duration-300 ${
+            className={`flex-1 py-2 px-4 rounded-full text-[10px] font-bold whitespace-nowrap transition-all duration-300 ${
               activeTab === tab 
                 ? 'bg-[#10b981] text-white shadow-lg shadow-emerald-200' 
                 : 'text-slate-400 hover:text-slate-600'
@@ -268,19 +384,24 @@ export default function App() {
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                   <div className="space-y-1">
                     <p className="text-[10px] text-slate-400 uppercase tracking-widest">11:00 AM</p>
-                    <p className="text-3xl font-black tracking-tighter text-slate-800">{history[0]?.s1100 || '--'}</p>
+                    <p className="text-3xl font-black tracking-tighter text-slate-800">{liveData?.s1100 || '--'}</p>
                   </div>
                   <div className="space-y-1 border-l border-slate-100">
                     <p className="text-[10px] text-slate-400 uppercase tracking-widest">12:01 PM</p>
-                    <p className="text-3xl font-black tracking-tighter text-[#10b981]">{history[0]?.s1201 || '--'}</p>
+                    <p className="text-3xl font-black tracking-tighter text-[#10b981]">
+                      {liveData?.s1201 !== '--' ? liveData?.s1201 : (liveData?.liveTwod || '--')}
+                    </p>
+                    {liveData?.s1201 === '--' && liveData?.liveTwod !== '--' && (
+                      <p className="text-[8px] text-emerald-500 font-bold animate-pulse">LIVE</p>
+                    )}
                   </div>
                   <div className="space-y-1 border-l border-slate-100">
                     <p className="text-[10px] text-slate-400 uppercase tracking-widest">03:00 PM</p>
-                    <p className="text-3xl font-black tracking-tighter text-slate-800">{history[0]?.s1500 || '--'}</p>
+                    <p className="text-3xl font-black tracking-tighter text-slate-800">{liveData?.s1500 || '--'}</p>
                   </div>
                   <div className="space-y-1 border-l border-slate-100">
                     <p className="text-[10px] text-slate-400 uppercase tracking-widest">04:30 PM</p>
-                    <p className="text-3xl font-black tracking-tighter text-slate-800">{history[0]?.s1630 || '--'}</p>
+                    <p className="text-3xl font-black tracking-tighter text-slate-800">{liveData?.s1630 || '--'}</p>
                   </div>
                 </div>
 
@@ -300,19 +421,21 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Quick Stats */}
-              <div className="grid grid-cols-3 gap-4">
-                {[
-                  { label: 'Hot', value: history[0]?.s1201 || '--', color: 'text-orange-500', bg: 'bg-orange-50' },
-                  { label: 'Cold', value: '09', color: 'text-blue-500', bg: 'bg-blue-50' },
-                  { label: 'Trend', value: 'Even', color: 'text-purple-500', bg: 'bg-purple-50' },
-                ].map((stat, i) => (
-                  <div key={i} className={`glass-card p-4 text-center ${stat.bg} border-none`}>
-                    <p className="text-[10px] uppercase text-slate-400 mb-1">{stat.label}</p>
-                    <p className={`text-xl font-bold ${stat.color}`}>{stat.value}</p>
-                  </div>
-                ))}
-              </div>
+                      <div className="grid grid-cols-3 gap-4">
+                        {[
+                          { label: 'Daily Hot', value: stats.hot, color: 'text-orange-500', bg: 'bg-orange-50' },
+                          { label: 'Daily Cold', value: stats.cold, color: 'text-blue-500', bg: 'bg-blue-50' },
+                          { label: 'Daily Trend', value: stats.trend, color: 'text-purple-500', bg: 'bg-purple-50' },
+                        ].map((stat, i) => (
+                          <div key={i} className={`glass-card p-4 text-center ${stat.bg} border-none`}>
+                            <p className="text-[10px] uppercase font-bold text-slate-400 mb-1">{stat.label}</p>
+                            <p className={`text-xl font-black ${stat.color}`}>{stat.value}</p>
+                          </div>
+                        ))}
+                      </div>
+                      <p className="text-[9px] text-center text-slate-400 font-medium">
+                        * Insights are calculated based on historical data until yesterday.
+                      </p>
             </motion.div>
           )}
 
@@ -324,6 +447,43 @@ export default function App() {
               exit={{ opacity: 0, scale: 1.05 }}
               className="space-y-6"
             >
+              {aiError && (
+                <div className="bg-red-50 border border-red-100 text-red-600 p-4 rounded-2xl text-xs flex items-center gap-2">
+                  <Info size={16} />
+                  <span>{aiError}</span>
+                </div>
+              )}
+              {dailyPrediction && (
+                <div className="glass-card p-6 border-emerald-500 bg-emerald-50/30">
+                  <div className="flex items-center justify-between mb-4">
+                    <div className="flex items-center gap-2">
+                      <Sparkles size={20} className="text-emerald-600" />
+                      <h3 className="text-sm font-bold uppercase tracking-widest text-emerald-600">Daily Overall Forecast (တစ်နေ့လုံးစာ)</h3>
+                    </div>
+                    {user && (
+                      <button 
+                        onClick={handleDailyPredict}
+                        disabled={dailyLoading}
+                        className="text-[10px] bg-emerald-100 text-emerald-600 hover:bg-emerald-200 px-2 py-1 rounded-full font-bold transition-colors disabled:opacity-50"
+                      >
+                        {dailyLoading ? 'SYNCING...' : 'RE-GENERATE'}
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-5 gap-2 mb-4">
+                    {dailyPrediction.predictions.map((pred: any, i: number) => (
+                      <div key={i} className="text-center p-2 bg-white rounded-xl shadow-sm border border-emerald-100">
+                        <p className="text-lg font-black text-emerald-700">{pred.number}</p>
+                        <p className="text-[8px] text-emerald-400 font-bold">{pred.probability}%</p>
+                      </div>
+                    ))}
+                  </div>
+                  <p className="text-xs text-slate-500 italic leading-relaxed">
+                    "{dailyPrediction.analysis}"
+                  </p>
+                </div>
+              )}
+
               {!predictions ? (
                 <div className="glass-card p-12 text-center space-y-4 bg-white">
                   <div className="w-16 h-16 bg-emerald-50 rounded-full flex items-center justify-center mx-auto animate-pulse">
@@ -341,16 +501,28 @@ export default function App() {
               ) : (
                 <>
                   <div className="glass-card p-6 bg-emerald-50/50 border-emerald-100">
-                    <div className="flex items-center gap-2 mb-4">
-                      <TrendingUp size={16} className="text-[#10b981]" />
-                      <h3 className="text-sm font-bold uppercase tracking-widest text-[#10b981]">AI Trend Analysis</h3>
+                    <div className="flex items-center justify-between mb-4">
+                      <div className="flex items-center gap-2">
+                        <TrendingUp size={16} className="text-[#10b981]" />
+                        <h3 className="text-sm font-bold uppercase tracking-widest text-[#10b981]">AI Trend Analysis</h3>
+                      </div>
+                      {predictionHistory.length > 0 && (
+                        <div className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-2 py-1 rounded-full">
+                          ACCURACY TRACKING ACTIVE
+                        </div>
+                      )}
                     </div>
                     <p className="text-sm leading-relaxed text-slate-600 italic">
                       "{predictions.analysis}"
                     </p>
-                    <div className="mt-4 pt-4 border-t border-emerald-100 flex items-center gap-2 text-[10px] text-emerald-600 font-bold">
-                      <Info size={12} />
-                      <span>TIP: History data များများရှိလေ ခန့်မှန်းချက် ပိုမှန်လေဖြစ်ပါသည်။</span>
+                    <div className="mt-4 pt-4 border-t border-emerald-100 flex items-center justify-between">
+                      <div className="flex items-center gap-2 text-[10px] text-emerald-600 font-bold">
+                        <Info size={12} />
+                        <span>Target: {predictions.targetSession}</span>
+                      </div>
+                      <div className="text-[10px] text-slate-400 font-medium">
+                        Based on {history.length} records
+                      </div>
                     </div>
                   </div>
 
@@ -500,25 +672,50 @@ export default function App() {
                       </tr>
                     </thead>
                     <tbody>
-                      {history.map((row: any, i) => (
-                        <tr key={row.id || i} className="border-b border-slate-50 hover:bg-slate-50/50 transition-colors">
-                          <td className="p-3 font-mono text-slate-600">{format(new Date(row.date), 'dd MMM')}</td>
-                          <td className="p-3 font-bold text-slate-700">{row.s1100}</td>
-                          <td className="p-3 font-bold text-[#10b981]">{row.s1201}</td>
-                          <td className="p-3 font-bold text-slate-700">{row.s1500}</td>
-                          <td className="p-3 font-bold text-slate-400">{row.s1630}</td>
-                          <td className="p-3 text-right">
-                            {user && (row.authorUid === user.uid) && (
-                              <button 
-                                onClick={() => removeHistory(row.id)}
-                                className="text-slate-300 hover:text-red-400 p-1 transition-colors"
-                              >
-                                <Trash2 size={14} />
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
+                      {history.map((row: any, i) => {
+                        const dateStr = format(new Date(row.date), 'yyyy-MM-dd');
+                        const dayPredictions = predictionHistory.filter(p => p.date === dateStr);
+                        
+                        const isCorrect = (session: string, value: string) => {
+                          if (!value || value === '--') return false;
+                          return dayPredictions.some(p => 
+                            p.targetSession.includes(session) && 
+                            p.predictions.some((pred: any) => pred.number === value)
+                          );
+                        };
+
+                        return (
+                          <tr key={row.id || i} className="border-b border-slate-50 hover:bg-slate-50/50 transition-colors">
+                            <td className="p-3 font-mono text-slate-600">{format(new Date(row.date), 'dd MMM')}</td>
+                            <td className={`p-3 font-bold ${isCorrect('11:00', row.s1100) ? 'text-emerald-600 bg-emerald-50' : 'text-slate-700'}`}>
+                              {row.s1100}
+                              {isCorrect('11:00', row.s1100) && <span className="ml-1 text-[8px] align-top">⭐</span>}
+                            </td>
+                            <td className={`p-3 font-bold ${isCorrect('12:01', row.s1201) ? 'text-emerald-600 bg-emerald-50' : 'text-[#10b981]'}`}>
+                              {row.s1201}
+                              {isCorrect('12:01', row.s1201) && <span className="ml-1 text-[8px] align-top">⭐</span>}
+                            </td>
+                            <td className={`p-3 font-bold ${isCorrect('15:00', row.s1500) ? 'text-emerald-600 bg-emerald-50' : 'text-slate-700'}`}>
+                              {row.s1500}
+                              {isCorrect('15:00', row.s1500) && <span className="ml-1 text-[8px] align-top">⭐</span>}
+                            </td>
+                            <td className={`p-3 font-bold ${isCorrect('16:30', row.s1630) ? 'text-emerald-600 bg-emerald-50' : 'text-slate-400'}`}>
+                              {row.s1630}
+                              {isCorrect('16:30', row.s1630) && <span className="ml-1 text-[8px] align-top">⭐</span>}
+                            </td>
+                            <td className="p-3 text-right">
+                              {user && (row.authorUid === user.uid) && (
+                                <button 
+                                  onClick={() => removeHistory(row.id)}
+                                  className="text-slate-300 hover:text-red-400 p-1 transition-colors"
+                                >
+                                  <Trash2 size={14} />
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                       {history.length === 0 && (
                         <tr>
                           <td colSpan={6} className="p-8 text-center text-slate-300">မှတ်တမ်းများ မရှိသေးပါ။</td>
@@ -528,6 +725,17 @@ export default function App() {
                   </table>
                 </div>
               </div>
+            </motion.div>
+          )}
+
+          {activeTab === 'analytics' && (
+            <motion.div
+              key="analytics"
+              initial={{ opacity: 0, y: 20 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -20 }}
+            >
+              <Analytics history={history} predictionHistory={predictionHistory} />
             </motion.div>
           )}
         </AnimatePresence>
